@@ -7,6 +7,7 @@ import sys
 from websockets import ConnectionClosedOK
 from websockets.sync.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from typing import Optional
 
 MASTER_URL = "http://localhost:8000"
 WS_MASTER_URL = MASTER_URL.replace("http://", "ws://").replace("https://", "wss://")
@@ -126,17 +127,74 @@ def tail_job(job_id: str):
         print(f"\n[TAIL] Stream closed unexpectedly: {e}")
     except KeyboardInterrupt:
         print("\n[TAIL] Detached from log stream (job continues running on cluster).")   
+    
+# CLI commands for status and job actions 
+def cmd_q():
+    jobs_data = requests.get(f"{MASTER_URL}/status/jobs").json()
+    print(f"{'JOB_ID':<38} {'OWNER':<14} {'STATUS':<10} {'RUNTIME':<9} {'RETRIES':<8} {'WORKER':<16} {'CMD'}")
+    print("-" * 115)
+    for j in jobs_data:
+        rt = f"{j['elapsed_runtime']}s" if j["elapsed_runtime"] is not None else "-"
+        worker = j["assigned_worker_id"] or "-"
+        retries = f"{j['retry_count']}/{j['max_retries']}"
+        print(f"{j['job_id']:<38} {j['submitter_id']:<14} {j['status']:<10} {rt:<9} {retries:<8} {worker:<16} {j['command']}")
+        if j["status"] == "HELD" and j.get("hold_reason"):
+            print(f"   └─ HoldReason: {j['hold_reason']}")
+
+def cmd_status():
+    workers_data = requests.get(f"{MASTER_URL}/status/workers").json()
+    print(f"{'WORKER_ID':<18} {'STATE':<8} {'CPUS (AVAIL/TOT)':<18} {'RAM MB (AVAIL/TOT)':<20} {'HB_AGE':<8} {'ATTRIBUTES'}")
+    print("-" * 115)
+    for w in workers_data:
+        cpus = f"{w['cpus_available']}/{w['cpus_total']}"
+        ram = f"{w['ram_available']}/{w['ram_total']}"
+        hb = f"{w['heartbeat_age_sec']}s"
+        print(f"{w['worker_id']:<18} {w['status']:<8} {cpus:<18} {ram:<20} {hb:<8} START={w['start_expression']} | {w['custom_attributes']}")
+
+def cmd_job_action(job_id: str, action: str, reason: Optional[str] = None):
+    payload = {"action": action}
+    if reason:
+        payload["reason"] = reason
+    resp = requests.post(f"{MASTER_URL}/jobs/{job_id}/action", json=payload)
+    if resp.status_code == 200:
+        print(resp.json()["message"])
+    else:
+        print(f"Error ({resp.status_code}): {resp.json().get('detail', resp.text)}")
              
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Mini-HTCondor Submit CLI")
-    parser.add_argument("sub_file", nargs="?", help="Path to the .sub file")
-    parser.add_argument("--tail", metavar="JOB_ID", help="Stream real-time logs of a job")
+    parser = argparse.ArgumentParser(description="Mini-HTCondor Submit & Cluster CLI")
+    parser.add_argument("sub_file", nargs="?", help="Path to the .sub file to submit")
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--q", action="store_true", help="Display the job queue (condor_q)")
+    group.add_argument("--status", action="store_true", help="Display worker node status (condor_status)")
+    group.add_argument("--tail", metavar="JOB_ID", help="Stream real-time logs of a job (condor_tail)")
+    group.add_argument("--hold", metavar="JOB_ID", help="Place a job on hold (condor_hold)")
+    group.add_argument("--release", metavar="JOB_ID", help="Release a held job back to QUEUED (condor_release)")
+    group.add_argument("--rm", metavar="JOB_ID", help="Remove/cancel a job (condor_rm)")
+
+    parser.add_argument("--reason", metavar="TEXT", help="Optional hold reason (used with --hold)")
+
     args = parser.parse_args()
 
-    if args.tail:
+    has_flag = any([args.q, args.status, args.tail, args.hold, args.release, args.rm])
+    if args.sub_file and has_flag:
+        parser.error("Cannot combine a .sub file with --q, --status, --tail, --hold, --release, or --rm.")
+
+    if args.q:
+        cmd_q()
+    elif args.status:
+        cmd_status()
+    elif args.tail:
         tail_job(args.tail)
+    elif args.hold:
+        cmd_job_action(args.hold, "hold", reason=args.reason)
+    elif args.release:
+        cmd_job_action(args.release, "release")
+    elif args.rm:
+        cmd_job_action(args.rm, "remove")
     elif args.sub_file:
         submit_jobs(args.sub_file)
     else:
-        parser.error("Provide either a .sub file to submit or --tail <job_id>.")
+        parser.error("Provide a .sub file or one of --q, --status, --tail, --hold, --release, --rm.")
             

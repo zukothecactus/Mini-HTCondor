@@ -22,6 +22,12 @@ LOCAL_DATASET = {
     os.path.abspath("./shared_cvmfs_data"): "/mnt/cvmfs/cms_open_data"
 }
 
+WORKER_START_EXPR = os.getenv("WORKER_START_EXPR", "True")
+WORKER_RANK_EXPR = os.getenv(
+    "WORKER_RANK_EXPR",
+    "10.0 if 'Run2012BC_DoubleMuParked_Muons' in job.requirements else (5.0 / (job.estimated_runtime + 1))"
+)
+
 #initializing a docker client
 try:
     docker_client = docker.from_env()
@@ -38,6 +44,8 @@ tail_stop_events: Dict[str, threading.Event] = {}
 
 active_control_ws = None
 control_ws_lock = threading.Lock()
+
+terminated_by_master: set[str] = set()  # Track jobs terminated by the master
 
 def send_control_json(payload:dict):
     with control_ws_lock:
@@ -100,6 +108,13 @@ def control_channel_daemon():
                         ).start()
                     elif action == "stop_tail" and job_id in tail_stop_events:
                         tail_stop_events[job_id].set()
+                    elif action == "kill_job" and job_id:
+                        terminated_by_master.add(job_id)
+                        with active_containers_lock:
+                            container = active_containers.get(job_id)
+                        if container:
+                            print(f"[{WORKER_ID}] Received kill_job for {job_id}. Terminating container...")
+                            threading.Thread(target=container.kill, daemon=True).start()
        except Exception:
            with control_ws_lock:
                 active_control_ws = None
@@ -120,6 +135,8 @@ def heartbeat_daemon():
                     "status": status,
                     "offered_cpus": 4.0,
                     "offered_ram": 8192, 
+                    "start_expression": WORKER_START_EXPR,
+                    "rank_expression": WORKER_RANK_EXPR,
                     "custom_attributes": {
                         "os_family": "el9", #enterprise linux 9, for example
                         "has_cvmfs": True,  #cern virtual file system for software distribution
@@ -298,9 +315,13 @@ def execute_job_thread(job: Dict[str, Any]):
                         f"{MASTER_URL}/jobs/{job_id}/output",
                         files={"file": ("output.tar.gz", f, "application/gzip")}
                     )
-            
-            final_status = "COMPLETED" if exit_code == 0 else "FAILED"
-            update_job(job_id, status=final_status, exit_code=exit_code, stdout=stdout, stderr=stderr)
+
+            if job_id in terminated_by_master:
+                terminated_by_master.discard(job_id)
+                print(f"[{WORKER_ID}] Skipping outcome report for {job_id} (terminated by Master).")
+            else:
+                final_status = "COMPLETED" if exit_code == 0 else "FAILED"
+                update_job(job_id, status=final_status, exit_code=exit_code, stdout=stdout, stderr=stderr)
             
         finally:
             with active_containers_lock:

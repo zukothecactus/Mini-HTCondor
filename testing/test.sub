@@ -9,7 +9,7 @@ request_memory = 1024.0
 estimated_runtime = 300
 
 # Custom Matchmaking: Require a worker with CVMFS attributes
-requirements = worker.offered_cpus_available >= job.required_cpus and worker.custom_attributes.get('has_cvmfs', False) == True
+requirements = worker.has_cvmfs == True and 'Run2012BC_DoubleMuParked_Muons' in worker.cached_datasets and (worker.gpu_model is UNDEFINED or worker.gpu_model != "K80")
 
 # Files to ship over the network
 transfer_input_files = script.py

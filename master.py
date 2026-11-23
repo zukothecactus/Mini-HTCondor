@@ -11,7 +11,8 @@ import os
 import json
 import shutil
 
-from models import Job, Worker, JobStatus, WorkerStatus, JobUpdateRequest, HeartbeatRequest
+from models import Job, Worker, JobStatus, WorkerStatus, JobUpdateRequest, HeartbeatRequest, JobActionRequest
+from classad import evaluate_classad_bool, evaluate_classad_float
 
 #collector, negotiator and scheduler
 
@@ -113,6 +114,15 @@ def save_state():
     except Exception as e:
         print(f"[MASTER] Failed to save spool file: {e}")
 
+def _release_worker_resources(job: Job):
+    '''restores reserved CPUs and RAM back to the assigned worker'''
+    if job.assigned_worker_id and job.assigned_worker_id in workers:
+        w = workers[job.assigned_worker_id]
+        w.offered_cpus_available = min(w.offered_cpus_total, w.offered_cpus_available + job.required_cpus)
+        w.offered_ram_available = min(w.offered_ram_total, w.offered_ram_available + int(job.required_ram))
+        if w.offered_cpus_available == w.offered_cpus_total and w.offered_ram_available == w.offered_ram_total:
+            w.status = WorkerStatus.IDLE
+        
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Start background negotiator / reconciliation task on app startup
@@ -150,7 +160,7 @@ async def master_reconciliation_loop():
             save_state()
         await asyncio.sleep(5)
 
-#adding a job to the queue
+#job CRUD endpoints
 @app.post("/jobs", response_model = Job)
 def submit_job(job_req:Job):
     """client submits a new job to the cluster"""
@@ -173,10 +183,15 @@ def worker_heartbeat(worker_id:str,
                                     offered_cpus_available=heartbeat_req.offered_cpus,
                                     offered_ram_total=heartbeat_req.offered_ram,
                                     offered_ram_available=heartbeat_req.offered_ram,
+                                    start_expression=heartbeat_req.start_expression,
+                                    rank_expression=heartbeat_req.rank_expression,
                                     custom_attributes=heartbeat_req.custom_attributes)
     else:
         workers[worker_id].last_heartbeat = datetime.now(timezone.utc)
         workers[worker_id].status = heartbeat_req.status
+        workers[worker_id].start_expression = heartbeat_req.start_expression
+        workers[worker_id].rank_expression = heartbeat_req.rank_expression
+        workers[worker_id].custom_attributes = heartbeat_req.custom_attributes
                 
     return workers[worker_id]
 
@@ -200,14 +215,31 @@ def get_next_job(worker_id:str):
     
     queued_jobs = [j for j in jobs.values() if j.status == JobStatus.QUEUED]
 
-    #sort the queued jobs
-    #primarily by submitter's current cluster usage (lower usage gets higher priority)
-    #secondarily by th eusers own job priority (lower number means higher priority)
+    # Filter by DAG dependencies and Bilateral ClassAd Handshake (job.requirements AND worker.start_expression)
+    compatible_jobs = []
+    for job in queued_jobs:
+        dependencies_met = all( (parent:= jobs.get(parent_id)) is not None and parent.status == JobStatus.COMPLETED for parent_id in job.depends_on)
+        
+        if not dependencies_met:
+            continue  # Skip this job if dependencies are not met
+        if not evaluate_classad_bool(job.requirements, job, worker):
+            continue
+        if not evaluate_classad_bool(worker.start_expression, job, worker):
+            continue
+        
+        compatible_jobs.append(job)
+    
+    
+    #sort the compatible jobs
+    #primarily by submitter's current cluster usage (lower usage gets higher priority) --- Fair Share
+    #secondly by the worker's rank expression (higher rank gets higher priority (the minus in from of the value)) --- Bilateral ClassAd
+    #thirdly by th eusers own job priority (lower number means higher priority)
     #finally by job_creation time (FIFO fallback)
     
-    queued_jobs.sort(key=lambda j: (
+    compatible_jobs.sort(key=lambda j: (
         user_usage.get(j.submitter_id, 0), 
-        j.user_priority, 
+        -evaluate_classad_float(worker.rank_expression, j, worker),
+        j.user_priority,
         j.created_at
     ))
     
@@ -215,22 +247,7 @@ def get_next_job(worker_id:str):
     shadow_job = None
     
     #ClassAd matching
-    for job in queued_jobs:
-        #DAG dependency check
-        dependencies_met = True
-        for parent_id in job.depends_on:
-            parent_job = jobs.get(parent_id)
-            if not parent_job or parent_job.status != JobStatus.COMPLETED:
-                dependencies_met = False
-                break
-        
-        if not dependencies_met:
-            continue  # Skip this job if dependencies are not met
-        
-        #checking resource requirements (regardless of priority or backfilling)
-        if not evaluate_classad(job, worker):
-            continue  # Skip this job if requirements are not met
-        
+    for job in compatible_jobs:        
         can_fit_eventually = (job.required_cpus <= worker.offered_cpus_total and job.required_ram <= worker.offered_ram_total)
         can_run_now = (job.required_cpus <= worker.offered_cpus_available and job.required_ram <= worker.offered_ram_available)
 
@@ -276,6 +293,12 @@ def update_job(
     
     job = jobs[job_id]
     
+    if job.status in (JobStatus.HELD, JobStatus.REMOVED):
+        return job  # Ignore late worker callbacks after user hold/remove
+
+    if update_req.status == JobStatus.RUNNING and job.started_at is None:
+        job.started_at = datetime.now(timezone.utc)
+    
     #checking if this is the 1st time  the job is being marked as COMPLETED or FAILED (to avoid double counting)
     is_newly_finished = (job.status not in [JobStatus.COMPLETED, JobStatus.FAILED]) and (update_req.status in [JobStatus.COMPLETED, JobStatus.FAILED])
     
@@ -311,6 +334,100 @@ def update_job(
     save_state()  # Persist the updated state to disk
     return job
 
+#
+@app.get("/status/jobs")
+def get_job_status():
+    now = datetime.now(timezone.utc)
+    result = []
+    for j in jobs.values():
+        elapsed = None
+        if j.status == JobStatus.RUNNING and j.started_at:
+            elapsed = round ((now - j.started_at).total_seconds(),1)
+        result.append({
+            "job_id"            : j.job_id,
+            "submitter_id"      : j.submitter_id,
+            "status"            : j.status.value,
+            "assigned_worker_id": j.assigned_worker_id,
+            "retry_count"       : j.retry_count,
+            "max_retries"       : j.max_retries,
+            "elapsed_runtime"   : elapsed,
+            "hold_reason"       : j.hold_reason,
+            "command"           : j.command,
+        })
+    return result
+
+@app.get("/status/workers")
+def get_worker_status():
+    now = datetime.now(timezone.utc)
+    return [
+        {
+            "worker_id": w.worker_id,
+            "status": w.status.value,
+            "cpus_available": w.offered_cpus_available,
+            "cpus_total": w.offered_cpus_total,
+            "ram_available": w.offered_ram_available,
+            "ram_total": w.offered_ram_total,
+            "heartbeat_age_sec": round((now - w.last_heartbeat).total_seconds(), 1),
+            "start_expression": w.start_expression,
+            "rank_expression": w.rank_expression,
+            "custom_attributes": w.custom_attributes,
+        }
+        for w in workers.values()
+    ]
+
+@app.post("/jobs/{job_id}/action")
+async def control_job(job_id: str, action_req: JobActionRequest):
+    """Allows users to hold, release, or remove jobs."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    job = jobs[job_id]
+    action = action_req.action.lower()
+    
+    if action == "release":
+        if job.status != JobStatus.HELD:
+            raise HTTPException(status_code=400, detail=f"Cannot release job in state {job.status.value}")
+        job.status = JobStatus.QUEUED
+        job.retry_count = 0
+        job.assigned_worker_id = None
+        job.started_at = None
+        job.hold_reason = None
+        save_state()
+        return {"message": f"Job {job_id} released back to the queue"}
+
+    if action in ("hold", "remove"):
+        if job.status in (JobStatus.COMPLETED, JobStatus.REMOVED):
+            raise HTTPException(status_code=400, detail=f"Job already in terminal state {job.status.value}")
+
+        prev_worker = job.assigned_worker_id
+        was_active = job.status in (JobStatus.ASSIGNED, JobStatus.RUNNING)
+        
+        if was_active:
+            _release_worker_resources(job)
+            if prev_worker in worker_control_sockets:
+                try:
+                    await worker_control_sockets[prev_worker].send_json({
+                        "action": "kill_job",
+                        "job_id": job_id
+                    })
+                except Exception:
+                    pass  # Ignore if the worker is unreachable
+        
+        job.assigned_worker_id = None
+        job.started_at = None
+        if action == "hold":
+            job.status = JobStatus.HELD
+            job.hold_reason = action_req.reason or "User-initiated hold (condor_hold)"
+        else:
+            job.status = JobStatus.REMOVED
+            job.hold_reason = None  # No hold reason for removed jobs
+        
+        save_state()
+        return {"message": f"Job {job_id} transitioned to {job.status.value} state"}
+    
+    raise HTTPException(status_code=400, detail=f"Invalid action: {action}. Use 'hold', 'release', or 'remove'.")
+    
+    
 
 #file sandboxing endpoints
 @app.post("/jobs/{job_id}/input")
@@ -394,7 +511,7 @@ async def worker_control_es(websocket: WebSocket, worker_id:str):
                 chunk = msg.get("data", "")
                 for q in list(job_log_subscribers.get(job_id, [])):
                     await q.put(chunk)
-            elif msg_type == "log_stream_end" and job_id:
+            elif msg_type == "log_eof" and job_id:
                 for q in list(job_log_subscribers.get(job_id, [])):
                     await q.put(None)  # None signals EOF
     except WebSocketDisconnect:

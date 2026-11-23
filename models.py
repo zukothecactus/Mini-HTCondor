@@ -13,6 +13,7 @@ class JobStatus(str, Enum):
     FAILED = "FAILED"
     HELD = "HELD" #if a job exceeds the max_retries
     SPOOLING = "SPOOLING"  # Awaiting input sandbox upload before entering the queue
+    REMOVED = "REMOVED"  # User initaited the removal (kill_job)
 class WorkerStatus(str, Enum):
     IDLE = "IDLE"
     BUSY = "BUSY"
@@ -62,6 +63,9 @@ class Job(BaseModel):
     user_priority: int = 0 #lower number means higher priority
     estimated_runtime: int = 3600 #in seconds, for backfilling
     
+    started_at: Optional[datetime] = None
+    hold_reason: Optional[str] = None
+    
 class Worker(BaseModel):
     worker_id:str = Field(default_factory=lambda: str(uuid.uuid4()))
     status: WorkerStatus = WorkerStatus.IDLE
@@ -73,6 +77,10 @@ class Worker(BaseModel):
     offered_ram_total: int = 8192 #8gb
     offered_ram_available: int = 8192
     
+    # Bilateral ClassAd policy & preference expressions
+    start_expression: str = "True"
+    rank_expression: str = "0.0"
+    
     #ClassAd attributes
     custom_attributes: Dict[str, Any] = Field(default_factory=dict) #for any additional attributes that the user wants to add to the worker
     
@@ -82,9 +90,15 @@ class JobUpdateRequest(BaseModel):
     exit_code: Optional[int] = None
     stdout: Optional[str] = None
     stderr: Optional[str] = None  
+
+class JobActionRequest(BaseModel):
+    action: str #"hold", "release", "remove" (for user-initiated job removal)
+    reason: Optional[str] = None #for hold or remove actions
     
 class HeartbeatRequest(BaseModel):
     status: WorkerStatus
     offered_cpus: float = 4.0
     offered_ram: int = 8192
+    start_expression: str = "True"
+    rank_expression: str = "0.0"
     custom_attributes: Dict[str, Any] = Field(default_factory=dict)
