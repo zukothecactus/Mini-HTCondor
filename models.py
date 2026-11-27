@@ -6,14 +6,16 @@ from datetime import datetime, timezone
 
 #ENUMS
 class JobStatus(str, Enum):
-    QUEUED = "QUEUED"
+    QUEUED = "QUEUED"        #IDLE
     ASSIGNED = "ASSIGNED"
     RUNNING = "RUNNING"
+    VACATED = "VACATED" #if a worker dies, the job is vacated and queued again
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     HELD = "HELD" #if a job exceeds the max_retries
     SPOOLING = "SPOOLING"  # Awaiting input sandbox upload before entering the queue
     REMOVED = "REMOVED"  # User initaited the removal (kill_job)
+    FLOCKED = "FLOCKED"  # Job is being sent to another scheduler (flock_job)
 class WorkerStatus(str, Enum):
     IDLE = "IDLE"
     BUSY = "BUSY"
@@ -66,6 +68,17 @@ class Job(BaseModel):
     started_at: Optional[datetime] = None
     hold_reason: Optional[str] = None
     
+    eviction_count: int = 0
+    
+    #for flocking
+    hop_count: int = 0
+    max_hops: int = 1
+    origin_master_url: Optional[str] = None
+    origin_job_id: Optional[str] = None
+    origin_callback_url: Optional[str] = None
+    remote_master_url: Optional[str] = None
+    remote_job_id: Optional[str] = None
+    
 class Worker(BaseModel):
     worker_id:str = Field(default_factory=lambda: str(uuid.uuid4()))
     status: WorkerStatus = WorkerStatus.IDLE
@@ -89,7 +102,9 @@ class JobUpdateRequest(BaseModel):
     status: JobStatus
     exit_code: Optional[int] = None
     stdout: Optional[str] = None
-    stderr: Optional[str] = None  
+    stderr: Optional[str] = None
+    evicted: bool = False
+    checkpoint_saved: bool = False 
 
 class JobActionRequest(BaseModel):
     action: str #"hold", "release", "remove" (for user-initiated job removal)
@@ -102,3 +117,12 @@ class HeartbeatRequest(BaseModel):
     start_expression: str = "True"
     rank_expression: str = "0.0"
     custom_attributes: Dict[str, Any] = Field(default_factory=dict)
+
+class FlockCallbackRequest(BaseModel):
+    remote_job_id: str
+    status: JobStatus
+    exit_code: Optional[int] = None
+    stdout: Optional[str] = None
+    stderr: Optional[str] = None
+    has_output_sandbox: bool = False
+    hold_reason: Optional[str] = None

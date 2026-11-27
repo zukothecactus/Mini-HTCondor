@@ -11,7 +11,7 @@ import json
 from websockets.sync.client import connect as ws_connect
 from typing import Dict, Any
 
-MASTER_URL = "http://localhost:8000"
+MASTER_URL = os.getenv("MASTER_URL", "http://localhost:8000").rstrip("/")
 WS_MASTER_URL = MASTER_URL.replace("http://", "ws://").replace("https://", "wss://")
 
 WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"  # Unique identifier for this worker
@@ -46,6 +46,7 @@ active_control_ws = None
 control_ws_lock = threading.Lock()
 
 terminated_by_master: set[str] = set()  # Track jobs terminated by the master
+vacated_by_master: set[str] = set()  # Track jobs vacated by the master
 
 def send_control_json(payload:dict):
     with control_ws_lock:
@@ -115,6 +116,13 @@ def control_channel_daemon():
                         if container:
                             print(f"[{WORKER_ID}] Received kill_job for {job_id}. Terminating container...")
                             threading.Thread(target=container.kill, daemon=True).start()
+                    elif action == "vacate_job" and job_id:
+                        vacated_by_master.add(job_id)
+                        with active_containers_lock:
+                            container = active_containers.get(job_id)
+                        if container:
+                            print(f"[{WORKER_ID}] Received vacate_job for {job_id}. Gracefully vacating...")
+                            threading.Thread(target=container.stop, kwargs={"timeout": 10}, daemon=True).start()
        except Exception:
            with control_ws_lock:
                 active_control_ws = None
@@ -161,13 +169,15 @@ def fetch_job() -> Dict[str, Any]:
         pass
     return None
 
-def update_job(job_id: str, status: str, exit_code: int = 0, stdout: str = "", stderr: str = ""):
+def update_job(job_id: str, status: str, exit_code: int = 0, stdout: str = "", stderr: str = "", evicted: bool = False, checkpoint_saved: bool = False):
     payload = {
         #job_id is already in the URL, and the master reads it from there
         "status": status,
         "exit_code": exit_code,
         "stdout": stdout,
-        "stderr": stderr
+        "stderr": stderr,
+        "evicted": evicted,
+        "checkpoint_saved": checkpoint_saved
     }
     try:
         requests.put(f"{MASTER_URL}/jobs/{job_id}", json=payload)
@@ -264,52 +274,55 @@ def execute_job_thread(job: Dict[str, Any]):
             
             while True:
                 container.reload()
-                
+
                 if container.status in ["exited", "dead"]:
                     result = container.wait()
-                    exit_code = result.get("StatusCode", -1)
+                    raw_exit_code = result.get("StatusCode", -1)
                     break
-                
+
                 elapsed_time = time.time() - start_time
-                if elapsed_time > runtime_limit and not evicted:
-                    print(f"[{WORKER_ID}] Job {job_id} exceeded {runtime_limit}s limit. Gracefully evicting...")
-                    threading.Thread(target=container.stop, kwargs={'timeout': grace_period}).start()
+                if (elapsed_time > runtime_limit or job_id in vacated_by_master) and not evicted:
+                    reason = "Master vacate request" if job_id in vacated_by_master else f"{runtime_limit}s runtime limit"
+                    print(f"[{WORKER_ID}] Evicting job {job_id} ({reason}). Sending SIGTERM...")
+                    threading.Thread(target=container.stop, kwargs={"timeout": grace_period}).start()
                     evicted = True
                 time.sleep(2)
-            
+
+            vacated_by_master.discard(job_id)
             stdout = container.logs(stdout=True, stderr=False).decode("utf-8")
             stderr = container.logs(stdout=False, stderr=True).decode("utf-8")
-        
+
             if evicted:
-                stderr += f"\n[SYSTEM] Job forcefully evicted after exceeding {runtime_limit}s estimated runtime."
-                exit_code = 124
-                
+                stderr += f"\n[SYSTEM] Job gracefully vacated after exceeding {runtime_limit}s slice."
+
             container.remove()
-            
-            #upload the checkpoint upon eviction
+
+            # Upload checkpoint upon eviction
+            checkpoint_uploaded = False
             checkpoint_target = job.get("checkpoint_file", "")
             if evicted and checkpoint_target:
                 checkpoint_path = os.path.join(workspace_dir, checkpoint_target)
                 if os.path.exists(checkpoint_path):
-                    print (f"[{WORKER_ID}] Found checkpoint file. Uploading checkpoint for {job_id}...")
+                    print(f"[{WORKER_ID}] Found checkpoint '{checkpoint_target}'. Uploading for {job_id}...")
                     checkpoint_tar_path = os.path.join(workspace_dir, "checkpoint.tar.gz")
                     with tarfile.open(checkpoint_tar_path, "w:gz") as tar:
                         tar.add(checkpoint_path, arcname=checkpoint_target)
-                        
+
                     with open(checkpoint_tar_path, "rb") as f:
-                        requests.post(
+                        ckpt_resp = requests.post(
                             f"{MASTER_URL}/jobs/{job_id}/checkpoint",
                             files={"file": ("checkpoint.tar.gz", f, "application/gzip")}
                         )
-            
-            if job.get("has_output_sandbox"):
-                print(f"[{WORKER_ID}] Uploading output sandbox for {job_id}...")
+                        checkpoint_uploaded = (ckpt_resp.status_code == 200)
+
+            if job.get("has_output_sandbox") and not evicted:
+                # Only upload final output sandbox when job finishes (not on intermediate vacate)
                 out_tar_path = os.path.join(workspace_dir, "output.tar.gz")
                 with tarfile.open(out_tar_path, "w:gz") as tar:
                     for item in os.listdir(workspace_dir):
                         if item != "output.tar.gz":
                             tar.add(os.path.join(workspace_dir, item), arcname=item)
-                
+
                 with open(out_tar_path, "rb") as f:
                     requests.post(
                         f"{MASTER_URL}/jobs/{job_id}/output",
@@ -319,9 +332,19 @@ def execute_job_thread(job: Dict[str, Any]):
             if job_id in terminated_by_master:
                 terminated_by_master.discard(job_id)
                 print(f"[{WORKER_ID}] Skipping outcome report for {job_id} (terminated by Master).")
+            elif evicted:
+                update_job(
+                    job_id,
+                    status="VACATED",
+                    exit_code=raw_exit_code,
+                    stdout=stdout,
+                    stderr=stderr,
+                    evicted=True,
+                    checkpoint_saved=checkpoint_uploaded,
+                )
             else:
-                final_status = "COMPLETED" if exit_code == 0 else "FAILED"
-                update_job(job_id, status=final_status, exit_code=exit_code, stdout=stdout, stderr=stderr)
+                final_status = "COMPLETED" if raw_exit_code == 0 else "FAILED"
+                update_job(job_id, status=final_status, exit_code=raw_exit_code, stdout=stdout, stderr=stderr)
             
         finally:
             with active_containers_lock:

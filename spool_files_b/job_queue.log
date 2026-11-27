@@ -1,0 +1,5 @@
+{"seq": 1, "ts": "2026-11-27T12:07:29.068161+00:00", "op": "SET_ATTR", "job_id": "68b8ae04-69ab-44dd-a284-4c17d095fa98", "delta": {"has_input_sandbox": true, "status": "QUEUED"}}
+{"seq": 2, "ts": "2026-11-27T12:07:33.001078+00:00", "op": "SET_ATTR", "job_id": "68b8ae04-69ab-44dd-a284-4c17d095fa98", "delta": {"status": "ASSIGNED", "assigned_worker_id": "worker-a87acbf8"}}
+{"seq": 3, "ts": "2026-11-27T12:07:39.740825+00:00", "op": "SET_ATTR", "job_id": "68b8ae04-69ab-44dd-a284-4c17d095fa98", "delta": {"started_at": "2026-11-27T12:07:39.740581+00:00", "status": "RUNNING", "exit_code": 0, "stdout": "", "stderr": ""}}
+{"seq": 4, "ts": "2026-11-27T12:07:41.870815+00:00", "op": "SET_ATTR", "job_id": "68b8ae04-69ab-44dd-a284-4c17d095fa98", "delta": {"has_output_sandbox": true}}
+{"seq": 5, "ts": "2026-11-27T12:07:43.919210+00:00", "op": "SET_ATTR", "job_id": "68b8ae04-69ab-44dd-a284-4c17d095fa98", "delta": {"status": "COMPLETED", "exit_code": 0, "stdout": "Attempting to read CVMFS dataset at: /mnt/cvmfs/cms_open_data/Run2012BC_DoubleMuParked_Muons.root\nSUCCESS! Found dataset directly on shared filesystem.\nFile Size: 2140.47 MB\n", "stderr": ""}}

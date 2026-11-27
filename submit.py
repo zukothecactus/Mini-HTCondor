@@ -9,7 +9,7 @@ from websockets.sync.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from typing import Optional
 
-MASTER_URL = "http://localhost:8000"
+MASTER_URL = os.getenv("MASTER_URL", "http://localhost:8000").rstrip("/")
 WS_MASTER_URL = MASTER_URL.replace("http://", "ws://").replace("https://", "wss://")
 
 def parse_sub_file(filepath):
@@ -130,14 +130,19 @@ def tail_job(job_id: str):
     
 # CLI commands for status and job actions 
 def cmd_q():
+    """Display the status of all jobs."""
     jobs_data = requests.get(f"{MASTER_URL}/status/jobs").json()
-    print(f"{'JOB_ID':<38} {'OWNER':<14} {'STATUS':<10} {'RUNTIME':<9} {'RETRIES':<8} {'WORKER':<16} {'CMD'}")
-    print("-" * 115)
+    print(f"{'JOB_ID':<38} {'OWNER':<14} {'STATUS':<10} {'RUNTIME':<9} {'RETRIES':<8} {'WORKER':<22} {'CMD'}")
+    print("-" * 121)
     for j in jobs_data:
         rt = f"{j['elapsed_runtime']}s" if j["elapsed_runtime"] is not None else "-"
-        worker = j["assigned_worker_id"] or "-"
+        if j["status"] == "FLOCKED" and j.get("remote_master_url"):
+            peer_host = j["remote_master_url"].replace("http://", "").replace("https://", "")
+            worker = f"flock@{peer_host}"
+        else:
+            worker = j["assigned_worker_id"] or "-"
         retries = f"{j['retry_count']}/{j['max_retries']}"
-        print(f"{j['job_id']:<38} {j['submitter_id']:<14} {j['status']:<10} {rt:<9} {retries:<8} {worker:<16} {j['command']}")
+        print(f"{j['job_id']:<38} {j['submitter_id']:<14} {j['status']:<10} {rt:<9} {retries:<8} {worker:<22} {j['command']}")
         if j["status"] == "HELD" and j.get("hold_reason"):
             print(f"   └─ HoldReason: {j['hold_reason']}")
 
@@ -161,6 +166,18 @@ def cmd_job_action(job_id: str, action: str, reason: Optional[str] = None):
     else:
         print(f"Error ({resp.status_code}): {resp.json().get('detail', resp.text)}")
              
+def fetch_output(job_id: str):
+    """Downloads the output sandbox tarball for a completed job."""
+    resp = requests.get(f"{MASTER_URL}/jobs/{job_id}/output", stream=True)
+    if resp.status_code != 200:
+        print(f"Error ({resp.status_code}): {resp.json().get('detail', resp.text)}")
+        return
+    out_filename = f"{job_id}_out.tar.gz"
+    with open(out_filename, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=8192):
+            f.write(chunk)
+    print(f"Downloaded output sandbox to {out_filename}")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Mini-HTCondor Submit & Cluster CLI")
     parser.add_argument("sub_file", nargs="?", help="Path to the .sub file to submit")
@@ -172,12 +189,13 @@ if __name__ == "__main__":
     group.add_argument("--hold", metavar="JOB_ID", help="Place a job on hold (condor_hold)")
     group.add_argument("--release", metavar="JOB_ID", help="Release a held job back to QUEUED (condor_release)")
     group.add_argument("--rm", metavar="JOB_ID", help="Remove/cancel a job (condor_rm)")
+    group.add_argument("--fetch-output", metavar="JOB_ID", help="Download output sandbox tarball")
 
     parser.add_argument("--reason", metavar="TEXT", help="Optional hold reason (used with --hold)")
 
     args = parser.parse_args()
 
-    has_flag = any([args.q, args.status, args.tail, args.hold, args.release, args.rm])
+    has_flag = any([args.q, args.status, args.tail, args.hold, args.release, args.rm, args.fetch_output])
     if args.sub_file and has_flag:
         parser.error("Cannot combine a .sub file with --q, --status, --tail, --hold, --release, or --rm.")
 
@@ -195,6 +213,8 @@ if __name__ == "__main__":
         cmd_job_action(args.rm, "remove")
     elif args.sub_file:
         submit_jobs(args.sub_file)
+    elif args.fetch_output:
+        fetch_output(args.fetch_output)
     else:
         parser.error("Provide a .sub file or one of --q, --status, --tail, --hold, --release, --rm.")
             

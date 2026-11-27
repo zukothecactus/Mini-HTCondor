@@ -1,7 +1,7 @@
-from fastapi import FastAPI, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect, websockets
+from fastapi import FastAPI, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import FileResponse
 from pathlib import Path
-from typing import Dict, Optional, Set
+from typing import Any, Dict, Optional, Set
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -10,18 +10,26 @@ import asyncio
 import os
 import json
 import shutil
+import wal
+import httpx
+import uuid
 
-from models import Job, Worker, JobStatus, WorkerStatus, JobUpdateRequest, HeartbeatRequest, JobActionRequest
+from models import Job, Worker, JobStatus, WorkerStatus, JobUpdateRequest, HeartbeatRequest, JobActionRequest, FlockCallbackRequest
 from classad import evaluate_classad_bool, evaluate_classad_float
+from wal import JobQueueWAL
 
 #collector, negotiator and scheduler
 
 LEASE_DURATION = 20  # seconds -> dead worker
 
 #spool dir for sandboxes
-SPOOL_DIR = Path("spool_files")
+SPOOL_DIR = Path(os.getenv("SPOOL_DIR", "spool_files"))
 SPOOL_DIR.mkdir(exist_ok=True)
 SPOOL_FILE = SPOOL_DIR / "spool.json"  # File to persist job state
+
+SELF_MASTER_URL = os.getenv("SELF_MASTER_URL", "http://localhost:8000")
+FLOCK_NODES = [u.strip() for u in os.getenv("FLOCK_NODES", "").split(",") if u.strip()]
+FLOCK_WAIT_THRESHOLD = int(os.getenv("FLOCK_WAIT_THRESHOLD", "30"))  # e.g. 30s for demo, 300s in prod
 
 #in-memory storage for jobs and workers (adding info, but also match making)
 jobs: Dict[str, Job]= {}
@@ -40,6 +48,8 @@ worker_control_sockets: Dict[str, WebSocket] = {}
 
 job_log_subscribers: Dict[str, Set[asyncio.Queue]] = {}
 
+wal = JobQueueWAL(SPOOL_DIR, compaction_threshold=100)  # Initialize the WAL with a compaction threshold of 100 operations
+master_boot_time = datetime.now(timezone.utc)
 
 
 def evaluate_classad(job: Job, worker: Worker) -> bool:
@@ -126,39 +136,350 @@ def _release_worker_resources(job: Job):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Start background negotiator / reconciliation task on app startup
+    global master_boot_time
+    master_boot_time = datetime.now(timezone.utc)
+    jobs.update(wal.recover()) # Recover jobs from the WAL on startup
     reconciliation_task = asyncio.create_task(master_reconciliation_loop())
     yield
     reconciliation_task.cancel()
 
 app = FastAPI(title = "Mini-HTCondor master node", description = "Implementation of a master node with ClassAd matchmaking and lease reconciliation.", lifespan = lifespan)
 
+def _requeue_lost_job(job: Job, reason: str) -> None:
+    """Transitions an orphaned/lost job back to QUEUED (or HELD) and appends a WAL delta."""
+    job.assigned_worker_id = None
+    job.started_at = None
+    job.retry_count += 1
+
+    if job.retry_count > job.max_retries:
+        job.status = JobStatus.HELD
+        job.hold_reason = f"{reason}; exceeded max retries ({job.max_retries})"
+        print(f"[MASTER] Holding job {job.job_id} (Retry {job.retry_count}/{job.max_retries}).")
+    else:
+        job.status = JobStatus.QUEUED
+        job.hold_reason = None
+        print(f"[MASTER] Re-queueing job {job.job_id} (Retry {job.retry_count}/{job.max_retries}).")
+
+    wal.log_set_attr(job.job_id, {
+        "status": job.status.value,
+        "assigned_worker_id": None,
+        "started_at": None,
+        "retry_count": job.retry_count,
+        "hold_reason": job.hold_reason,
+    }, jobs)
+
+
+#flocking support functions
+
+async def _send_flock_webhook(job: Job) -> None:
+    """Pushes terminal job outcome from Peer Master back to Origin Master."""
+    if not job.origin_callback_url:
+        return
+
+    payload = FlockCallbackRequest(
+        remote_job_id=job.job_id,
+        status=job.status,
+        exit_code=job.exit_code,
+        stdout=job.stdout,
+        stderr=job.stderr,
+        has_output_sandbox=job.has_output_sandbox,
+        hold_reason=job.hold_reason,
+    ).model_dump(mode="json")
+
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(job.origin_callback_url, json=payload)
+                if resp.status_code == 200:
+                    print(f"[FLOCK] Callback delivered for remote job {job.job_id} -> {job.origin_callback_url}")
+                    return
+        except Exception as e:
+            print(f"[FLOCK] Callback attempt {attempt + 1}/3 failed for {job.job_id}: {e}")
+        await asyncio.sleep(2 * (attempt + 1))
+
+async def _finalize_flocked_job(job: Job, cb: FlockCallbackRequest) -> None:
+    """Applies remote outcome to an Origin FLOCKED job and pulls its output sandbox."""
+    if job.status != JobStatus.FLOCKED:
+        return  # Idempotency guard against duplicate webhook / poll deliveries
+
+    if cb.has_output_sandbox and job.remote_master_url and job.remote_job_id:
+        out_url = f"{job.remote_master_url}/jobs/{job.remote_job_id}/output"
+        local_out_path = SPOOL_DIR / f"{job.job_id}_out.tar.gz"
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                async with client.stream("GET", out_url) as resp:
+                    if resp.status_code == 200:
+                        with open(local_out_path, "wb") as f:
+                            async for chunk in resp.aiter_bytes(chunk_size=8192):
+                                f.write(chunk)
+                        job.has_output_sandbox = True
+        except Exception as e:
+            print(f"[FLOCK] Failed to fetch output sandbox for {job.job_id} from {out_url}: {e}")
+
+    job.status = cb.status
+    job.exit_code = cb.exit_code
+    job.stdout = cb.stdout
+    job.stderr = cb.stderr
+    job.hold_reason = cb.hold_reason
+
+    if job.status == JobStatus.FAILED:
+        for child_job in jobs.values():
+            if job.job_id in child_job.depends_on:
+                child_job.status = JobStatus.HELD
+                child_job.hold_reason = f"Parent job {job.job_id} failed on remote flock peer"
+                wal.log_set_attr(child_job.job_id, {
+                    "status": JobStatus.HELD.value,
+                    "hold_reason": child_job.hold_reason,
+                }, jobs)
+
+    wal.log_set_attr(job.job_id, {
+        "status": job.status.value,
+        "exit_code": job.exit_code,
+        "stdout": job.stdout,
+        "stderr": job.stderr,
+        "hold_reason": job.hold_reason,
+        "has_output_sandbox": job.has_output_sandbox,
+    }, jobs)
+    print(f"[FLOCK] Job {job.job_id} finalized from peer {job.remote_master_url} with status {job.status.value}.")
+
+def _can_run_locally(job: Job) -> bool:
+    """Returns True if at least one live local worker can immediately accept and fit the job."""
+    for w in workers.values():
+        if w.status == WorkerStatus.DEAD:
+            continue
+        if w.offered_cpus_available < job.required_cpus or w.offered_ram_available < job.required_ram:
+            continue
+        if not evaluate_classad_bool(job.requirements, job, w):
+            continue
+        if not evaluate_classad_bool(w.start_expression, job, w):
+            continue
+        return True
+    return False
+
+async def _select_flock_peer(client: httpx.AsyncClient, job: Job) -> Optional[str]:
+    """Queries FLOCK_NODES and returns the peer URL with the highest-ranking compatible slot."""
+    best_peer: Optional[str] = None
+    best_score = (-1.0, -1.0)  # (rank_score, available_cpus)
+
+    for peer_url in FLOCK_NODES:
+        if peer_url == SELF_MASTER_URL:
+            continue
+        try:
+            resp = await client.get(f"{peer_url}/status/workers", timeout=3.0)
+            if resp.status_code != 200:
+                continue
+
+            for w_data in resp.json():
+                if w_data.get("status") == WorkerStatus.DEAD.value:
+                    continue
+                if (
+                    w_data.get("cpus_available", 0.0) < job.required_cpus
+                    or w_data.get("ram_available", 0) < job.required_ram
+                ):
+                    continue
+
+                remote_worker = Worker(
+                    worker_id=w_data["worker_id"],
+                    status=WorkerStatus(w_data["status"]),
+                    offered_cpus_total=w_data["cpus_total"],
+                    offered_cpus_available=w_data["cpus_available"],
+                    offered_ram_total=w_data["ram_total"],
+                    offered_ram_available=w_data["ram_available"],
+                    start_expression=w_data.get("start_expression", "True"),
+                    rank_expression=w_data.get("rank_expression", "0.0"),
+                    custom_attributes=w_data.get("custom_attributes", {}),
+                )
+
+                if not evaluate_classad_bool(job.requirements, job, remote_worker):
+                    continue
+                if not evaluate_classad_bool(remote_worker.start_expression, job, remote_worker):
+                    continue
+
+                rank_score = evaluate_classad_float(remote_worker.rank_expression, job, remote_worker)
+                score = (rank_score, remote_worker.offered_cpus_available)
+                if score > best_score:
+                    best_score = score
+                    best_peer = peer_url
+        except Exception:
+            continue
+
+    return best_peer
+
+async def _dispatch_job_to_peer(client: httpx.AsyncClient, job: Job, peer_url: str) -> bool:
+    """Packages a queued job + sandboxes and submits it to a peer Master."""
+    in_tar = SPOOL_DIR / f"{job.job_id}_in.tar.gz"
+    ckpt_tar = SPOOL_DIR / f"{job.job_id}_checkpoint.tar.gz"
+    has_in = job.has_input_sandbox and in_tar.exists()
+    has_ckpt = job.has_checkpoint and ckpt_tar.exists()
+    needs_spooling = has_in or has_ckpt
+
+    outbound = job.model_dump(mode="json")
+    outbound["job_id"] = str(uuid.uuid4())
+    outbound["status"] = JobStatus.SPOOLING.value if needs_spooling else JobStatus.QUEUED.value
+    outbound["assigned_worker_id"] = None
+    outbound["started_at"] = None
+    outbound["retry_count"] = 0
+    outbound["eviction_count"] = 0
+    outbound["hold_reason"] = None
+    outbound["exit_code"] = None
+    outbound["stdout"] = None
+    outbound["stderr"] = None
+    outbound["depends_on"] = []  # Parents are already COMPLETED on Origin
+    outbound["has_input_sandbox"] = has_in
+    outbound["has_checkpoint"] = has_ckpt
+
+    # Federation metadata
+    outbound["hop_count"] = job.hop_count + 1
+    outbound["origin_master_url"] = SELF_MASTER_URL
+    outbound["origin_job_id"] = job.job_id
+    outbound["origin_callback_url"] = f"{SELF_MASTER_URL}/flock/callback/{job.job_id}"
+    outbound["remote_master_url"] = None
+    outbound["remote_job_id"] = None
+
+    try:
+        create_resp = await client.post(f"{peer_url}/jobs", json=outbound, timeout=10.0)
+        if create_resp.status_code != 200:
+            return False
+        remote_job_id = create_resp.json()["job_id"]
+
+        if has_ckpt:
+            with open(ckpt_tar, "rb") as f:
+                r = await client.post(
+                    f"{peer_url}/jobs/{remote_job_id}/checkpoint",
+                    files={"file": ("checkpoint.tar.gz", f, "application/gzip")},
+                    timeout=30.0,
+                )
+                if r.status_code != 200:
+                    return False
+
+        if has_in:
+            with open(in_tar, "rb") as f:
+                r = await client.post(
+                    f"{peer_url}/jobs/{remote_job_id}/input",
+                    files={"file": ("input.tar.gz", f, "application/gzip")},
+                    timeout=30.0,
+                )
+                if r.status_code != 200:
+                    return False
+
+        # Guard against a local worker claiming the job while HTTP uploads were in flight
+        if job.status != JobStatus.QUEUED:
+            await client.post(
+                f"{peer_url}/jobs/{remote_job_id}/action",
+                json={"action": "remove", "reason": "Claimed locally during flock transfer"},
+                timeout=5.0,
+            )
+            return False
+
+        job.status = JobStatus.FLOCKED
+        job.remote_master_url = peer_url
+        job.remote_job_id = remote_job_id
+
+        wal.log_set_attr(job.job_id, {
+            "status": JobStatus.FLOCKED.value,
+            "remote_master_url": peer_url,
+            "remote_job_id": remote_job_id,
+        }, jobs)
+        print(f"[FLOCK] Flocked job {job.job_id} -> {peer_url} (remote_id={remote_job_id})")
+        return True
+    except Exception as e:
+        print(f"[FLOCK] Failed to flock job {job.job_id} to {peer_url}: {e}")
+        return False
+
+async def _run_flocking_cycle(client: httpx.AsyncClient, now: datetime) -> None:
+    """Dispatches starved local QUEUED jobs to available peer Masters."""
+    if not FLOCK_NODES:
+        return
+
+    candidates = [
+        j for j in list(jobs.values())
+        if j.status == JobStatus.QUEUED
+        and j.hop_count < j.max_hops
+        and (now - j.created_at).total_seconds() >= FLOCK_WAIT_THRESHOLD
+        and all(
+            (parent := jobs.get(pid)) is not None and parent.status == JobStatus.COMPLETED
+            for pid in j.depends_on
+        )
+    ]
+    candidates.sort(key=lambda j: (j.user_priority, j.created_at))
+
+    for job in candidates:
+        if job.status != JobStatus.QUEUED or _can_run_locally(job):
+            continue
+        peer_url = await _select_flock_peer(client, job)
+        if peer_url:
+            await _dispatch_job_to_peer(client, job, peer_url)
+
+async def _reconcile_flocked_jobs(client: httpx.AsyncClient) -> None:
+    """Polls peer Masters for FLOCKED jobs in case a completion webhook was missed."""
+    flocked_jobs = [j for j in list(jobs.values()) if j.status == JobStatus.FLOCKED]
+    for job in flocked_jobs:
+        if not job.remote_master_url or not job.remote_job_id:
+            continue
+        try:
+            resp = await client.get(
+                f"{job.remote_master_url}/jobs/{job.remote_job_id}",
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                remote = resp.json()
+                remote_status = JobStatus(remote["status"])
+                if remote_status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.HELD):
+                    cb = FlockCallbackRequest(
+                        remote_job_id=job.remote_job_id,
+                        status=remote_status,
+                        exit_code=remote.get("exit_code"),
+                        stdout=remote.get("stdout"),
+                        stderr=remote.get("stderr"),
+                        has_output_sandbox=remote.get("has_output_sandbox", False),
+                        hold_reason=remote.get("hold_reason"),
+                    )
+                    await _finalize_flocked_job(job, cb)
+            elif resp.status_code == 404:
+                # Peer lost the job (e.g., restarted without persistence); reclaim locally
+                job.remote_master_url = None
+                job.remote_job_id = None
+                _requeue_lost_job(job, "Remote flock job missing on peer Master")
+        except Exception:
+            pass  # Peer temporarily unreachable; retry on next reconciliation tick
+
+
+
 async def master_reconciliation_loop():
-    ''' periodic bk loop: checks worker health and requeues lost jobs'''
+    """Periodic background loop: checks worker heartbeats and requeues lost or orphaned jobs."""
     while True:
-        state_changed = False
         now = datetime.now(timezone.utc)
+
+        # 1. Detect registered workers whose heartbeat lease expired
         for worker_id, worker in list(workers.items()):
             seconds_since_last_heartbeat = (now - worker.last_heartbeat).total_seconds()
-            if seconds_since_last_heartbeat > LEASE_DURATION and worker.status!=WorkerStatus.DEAD:
-                print(f"[MASTER] Worker {worker_id} is DEAD. Last heartbeat was {seconds_since_last_heartbeat:.2f} seconds ago. Requeuing its jobs...")
-                #mark the worker as dead
+            if seconds_since_last_heartbeat > LEASE_DURATION and worker.status != WorkerStatus.DEAD:
+                print(f"[MASTER] Worker {worker_id} is DEAD ({seconds_since_last_heartbeat:.2f}s since heartbeat). Requeuing jobs...")
                 worker.status = WorkerStatus.DEAD
-                
+
                 for job in jobs.values():
-                    if job.assigned_worker_id == worker_id and job.status in [JobStatus.ASSIGNED, JobStatus.RUNNING]:
-                        job.assigned_worker_id = None
-                        job.retry_count += 1
-                        if job.retry_count >job.max_retries:
-                            print(f"[MASTER] Re-queueing job {job.job_id} (Retry {job.retry_count}/{job.max_retries}).")
-                            job.status = JobStatus.HELD
-                        else:
-                            print(f"[MASTER] Re-queueing job {job.job_id} (Retry {job.retry_count}/{job.max_retries}).")
-                            job.status = JobStatus.QUEUED
-                        state_changed = True
-                        
-        if state_changed:
-            save_state()
+                    if job.assigned_worker_id == worker_id and job.status in (JobStatus.ASSIGNED, JobStatus.RUNNING):
+                        _requeue_lost_job(job, f"Worker {worker_id} lease expired")
+
+        # 2. Catch jobs recovered from job_queue.log whose worker died while Master was offline
+        if (now - master_boot_time).total_seconds() > LEASE_DURATION:
+            for job in jobs.values():
+                if (
+                    job.status in (JobStatus.ASSIGNED, JobStatus.RUNNING)
+                    and job.assigned_worker_id
+                    and job.assigned_worker_id not in workers
+                ):
+                    _requeue_lost_job(job, f"Worker {job.assigned_worker_id} missing after Master recovery")
+
+        if FLOCK_NODES or any(j.status == JobStatus.FLOCKED for j in jobs.values()):
+            async with httpx.AsyncClient() as client:
+                await _reconcile_flocked_jobs(client)
+                await _run_flocking_cycle(client, now)
+
         await asyncio.sleep(5)
+
+
+
 
 #job CRUD endpoints
 @app.post("/jobs", response_model = Job)
@@ -277,7 +598,7 @@ def get_next_job(worker_id:str):
             if worker.offered_cpus_available == 0: 
                 worker.status = WorkerStatus.BUSY
 
-            save_state()  # Persist the updated state to disk
+            wal.log_set_attr(job.job_id, {"status": job.status.value, "assigned_worker_id": worker_id}, jobs)
             return job
     
     return None #no jobs available
@@ -285,7 +606,8 @@ def get_next_job(worker_id:str):
 @app.put("/jobs/{job_id}")
 def update_job(
     job_id:str,
-    update_req: JobUpdateRequest
+    update_req: JobUpdateRequest, 
+    background_tasks: BackgroundTasks
 ):
     """worker updates the outcome of a job"""
     if job_id not in jobs:
@@ -296,45 +618,86 @@ def update_job(
     if job.status in (JobStatus.HELD, JobStatus.REMOVED):
         return job  # Ignore late worker callbacks after user hold/remove
 
+    delta: Dict[str, Any] = {}
+    
     if update_req.status == JobStatus.RUNNING and job.started_at is None:
         job.started_at = datetime.now(timezone.utc)
+        delta["started_at"] = job.started_at.isoformat()
+    
+    #graceful eviction and vacate loop
+    if update_req.evicted or update_req.status == JobStatus.VACATED:
+        _release_worker_resources(job)
+        job.assigned_worker_id = None
+        job.started_at = None
+        job.eviction_count += 1
+        job.retry_count += 1
+        
+        if update_req.stdout is not None:
+            job.stdout = update_req.stdout
+        if update_req.stderr is not None:
+            job.stderr = update_req.stderr
+
+        if job.retry_count > job.max_retries:
+            job.status = JobStatus.HELD
+            job.hold_reason = f"Exceeded max retries ({job.max_retries}) after {job.eviction_count} evictions"
+        else:
+            job.status = JobStatus.QUEUED  # Back to IDLE queue; has_checkpoint=True is preserved
+
+        wal.log_set_attr(job_id, {
+            "status": job.status.value,
+            "assigned_worker_id": None,
+            "started_at": None,
+            "eviction_count": job.eviction_count,
+            "retry_count": job.retry_count,
+            "hold_reason": job.hold_reason,
+            "stdout": job.stdout,
+            "stderr": job.stderr,
+        }, jobs)
+        
+        if (job.origin_callback_url and job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.HELD)):
+            background_tasks.add_task(_send_flock_webhook, job.model_copy(deep=True))
+        return job
     
     #checking if this is the 1st time  the job is being marked as COMPLETED or FAILED (to avoid double counting)
-    is_newly_finished = (job.status not in [JobStatus.COMPLETED, JobStatus.FAILED]) and (update_req.status in [JobStatus.COMPLETED, JobStatus.FAILED])
+    is_newly_finished = (
+        job.status not in (JobStatus.COMPLETED, JobStatus.FAILED)
+        and update_req.status in (JobStatus.COMPLETED, JobStatus.FAILED)
+    )
     
     #updating the state
     job.status = update_req.status
+    delta["status"] = job.status.value
     
     if update_req.exit_code is not None:
         job.exit_code = update_req.exit_code
+        delta["exit_code"] = job.exit_code
     if update_req.stdout is not None:
         job.stdout = update_req.stdout
+        delta["stdout"] = job.stdout
     if update_req.stderr is not None:
         job.stderr = update_req.stderr
+        delta["stderr"] = job.stderr
         
     if update_req.status == JobStatus.FAILED:
         for child_job in jobs.values():
             if job_id in child_job.depends_on: #if the failed job is a parent of another job, we mark it as HELD (cant run till the parent is fixed)
                 child_job.status = JobStatus.HELD
-                print(f"[MASTER] Job {child_job.job_id} HELD due to parent {job_id} failure.")        
+                child_job.hold_reason = f"Parent job {job_id} failed"
+                wal.log_set_attr(child_job.job_id, {
+                    "status": JobStatus.HELD.value,
+                    "hold_reason": child_job.hold_reason,
+                }, jobs)        
         
     # 3. Only restore resources if the transition actually happened just now
     if is_newly_finished:
-        if job.assigned_worker_id and job.assigned_worker_id in workers:
-            w = workers[job.assigned_worker_id]
-            #restoring the master node capacity for the worker (with a min() clamp, just in case)
-            w.offered_cpus_available = min(w.offered_cpus_total, w.offered_cpus_available + job.required_cpus)
-            w.offered_ram_available = min(w.offered_ram_total, w.offered_ram_available + int(job.required_ram))
-            
-            # For dynamic multi-tenancy, a worker is only IDLE if it has 100% of its resources free.
-            # Otherwise, it remains BUSY (partially occupied).
-            if w.offered_cpus_available == w.offered_cpus_total and w.offered_ram_available == w.offered_ram_total:
-                w.status = WorkerStatus.IDLE
+        _release_worker_resources(job)
            
-    save_state()  # Persist the updated state to disk
+    wal.log_set_attr(job_id, delta, jobs)
     return job
 
-#
+
+
+# endpoints for job and worker status and job control
 @app.get("/status/jobs")
 def get_job_status():
     now = datetime.now(timezone.utc)
@@ -342,12 +705,14 @@ def get_job_status():
     for j in jobs.values():
         elapsed = None
         if j.status == JobStatus.RUNNING and j.started_at:
-            elapsed = round ((now - j.started_at).total_seconds(),1)
+            elapsed = round((now - j.started_at).total_seconds(), 1)
         result.append({
             "job_id"            : j.job_id,
             "submitter_id"      : j.submitter_id,
             "status"            : j.status.value,
             "assigned_worker_id": j.assigned_worker_id,
+            "remote_master_url" : j.remote_master_url,
+            "remote_job_id"     : j.remote_job_id,
             "retry_count"       : j.retry_count,
             "max_retries"       : j.max_retries,
             "elapsed_runtime"   : elapsed,
@@ -392,7 +757,13 @@ async def control_job(job_id: str, action_req: JobActionRequest):
         job.assigned_worker_id = None
         job.started_at = None
         job.hold_reason = None
-        save_state()
+        wal.log_set_attr(job_id, {
+            "status": job.status.value,
+            "retry_count": job.retry_count,
+            "assigned_worker_id": job.assigned_worker_id,
+            "started_at": job.started_at,
+            "hold_reason": job.hold_reason
+        }, jobs)
         return {"message": f"Job {job_id} released back to the queue"}
 
     if action in ("hold", "remove"):
@@ -401,7 +772,8 @@ async def control_job(job_id: str, action_req: JobActionRequest):
 
         prev_worker = job.assigned_worker_id
         was_active = job.status in (JobStatus.ASSIGNED, JobStatus.RUNNING)
-        
+        was_flocked = job.status == JobStatus.FLOCKED
+
         if was_active:
             _release_worker_resources(job)
             if prev_worker in worker_control_sockets:
@@ -411,18 +783,36 @@ async def control_job(job_id: str, action_req: JobActionRequest):
                         "job_id": job_id
                     })
                 except Exception:
-                    pass  # Ignore if the worker is unreachable
-        
+                    pass
+        elif was_flocked and job.remote_master_url and job.remote_job_id:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    await client.post(
+                        f"{job.remote_master_url}/jobs/{job.remote_job_id}/action",
+                        json={"action": "remove", "reason": f"Origin Master {action}"},
+                    )
+            except Exception:
+                pass # Ignore failures; the remote Master may be down or unreachable
+
         job.assigned_worker_id = None
+        job.remote_master_url = None
+        job.remote_job_id = None
         job.started_at = None
         if action == "hold":
             job.status = JobStatus.HELD
             job.hold_reason = action_req.reason or "User-initiated hold (condor_hold)"
         else:
             job.status = JobStatus.REMOVED
-            job.hold_reason = None  # No hold reason for removed jobs
-        
-        save_state()
+            job.hold_reason = None
+
+        wal.log_set_attr(job_id, {
+            "status": job.status.value,
+            "assigned_worker_id": None,
+            "remote_master_url": None,
+            "remote_job_id": None,
+            "started_at": None,
+            "hold_reason": job.hold_reason,
+        }, jobs)
         return {"message": f"Job {job_id} transitioned to {job.status.value} state"}
     
     raise HTTPException(status_code=400, detail=f"Invalid action: {action}. Use 'hold', 'release', or 'remove'.")
@@ -441,7 +831,8 @@ async def upload_job_input(job_id: str, file: UploadFile = File(...)):
     jobs[job_id].has_input_sandbox = True
     if jobs[job_id].status == JobStatus.SPOOLING:
         jobs[job_id].status = JobStatus.QUEUED  # Move to QUEUED if it was waiting for input files
-    save_state()  # Persist the updated state to disk
+        
+    wal.log_set_attr(job_id, {"has_input_sandbox": True, "status": jobs[job_id].status.value}, jobs)
     return {"message": "Input files uploaded successfully."}
 
 @app.get("/jobs/{job_id}/input")
@@ -457,7 +848,7 @@ async def upload_job_output(job_id: str, file: UploadFile = File(...)):
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     jobs[job_id].has_output_sandbox = True
-    save_state()  # Persist the updated state to disk
+    wal.log_set_attr(job_id, {"has_output_sandbox": True}, jobs)
     return {"message": "Output files uploaded successfully."}
 
 #job checkpointing endpoints
@@ -468,9 +859,15 @@ async def upload_job_checkpoint(job_id: str, file: UploadFile = File(...)):
     file_path = SPOOL_DIR / f"{job_id}_checkpoint.tar.gz"
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-    
+
     jobs[job_id].has_checkpoint = True
-    save_state()  # Persist the updated state to disk
+    if jobs[job_id].status == JobStatus.SPOOLING and not jobs[job_id].has_input_sandbox:
+        jobs[job_id].status = JobStatus.QUEUED
+
+    wal.log_set_attr(job_id, {
+        "has_checkpoint": True,
+        "status": jobs[job_id].status.value,
+    }, jobs)
     return {"message": "Checkpoint files uploaded successfully."}
 
 @app.get("/jobs/{job_id}/checkpoint")
@@ -609,5 +1006,36 @@ async def client_tail_ws(websocket: WebSocket, job_id:str):
         except Exception:
             pass
 
+
+#endpoints for flocking (multi-master federation)
+@app.get("/jobs/{job_id}", response_model=Job)
+def get_job(job_id: str):
+    """Returns full metadata and state for a single job (used by Origin reconciliation)."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return jobs[job_id]
+
+@app.get("/jobs/{job_id}/output")
+def download_job_output(job_id: str):
+    """Serves the output sandbox tarball (used by Origin Master after flocked execution)."""
+    file_path = SPOOL_DIR / f"{job_id}_out.tar.gz"
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Output sandbox not found")
+    return FileResponse(file_path, media_type="application/gzip", filename=f"{job_id}_out.tar.gz")
+
+@app.post("/flock/callback/{job_id}")
+async def flock_callback(job_id: str, cb: FlockCallbackRequest):
+    """Receives completion webhook from a Peer Master."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Origin job not found")
+
+    job = jobs[job_id]
+    if job.remote_job_id and cb.remote_job_id != job.remote_job_id:
+        raise HTTPException(status_code=409, detail="Stale remote_job_id callback")
+
+    await _finalize_flocked_job(job, cb)
+    return {"message": f"Callback processed for {job_id}"}
+
 if __name__ == "__main__":
-    uvicorn.run('master:app', host="0.0.0.0", port=8000, reload=True)
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("master:app", host="0.0.0.0", port=port, reload=True)
