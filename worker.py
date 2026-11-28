@@ -137,24 +137,27 @@ def heartbeat_daemon():
     while True:
         status = get_worker_status()
         try:
-            requests.post(
+            resp = requests.post(
                 f"{MASTER_URL}/workers/{WORKER_ID}/heartbeat",
                 json={
                     "status": status,
                     "offered_cpus": 4.0,
-                    "offered_ram": 8192, 
+                    "offered_ram": 8192,
                     "start_expression": WORKER_START_EXPR,
                     "rank_expression": WORKER_RANK_EXPR,
                     "custom_attributes": {
-                        "os_family": "el9", #enterprise linux 9, for example
-                        "has_cvmfs": True,  #cern virtual file system for software distribution
+                        "os_family": "el9",
+                        "has_cvmfs": True,
                         "cached_datasets": ["Run2012BC_DoubleMuParked_Muons"],
-                        "gpu_available": False
-                    }
-                }
+                        "gpu_available": False,
+                    },
+                },
+                timeout=5.0,
             )
-        except requests.exceptions.RequestException:
-            pass
+            if resp.status_code != 200:
+                print(f"[{WORKER_ID}] Heartbeat rejected ({resp.status_code}): {resp.text}")
+        except requests.exceptions.RequestException as e:
+            print(f"[{WORKER_ID}] Heartbeat failed to reach {MASTER_URL}: {e}")
         time.sleep(HEARTBEAT_INTERVAL)
         
 def fetch_job() -> Dict[str, Any]:
@@ -171,13 +174,13 @@ def fetch_job() -> Dict[str, Any]:
 
 def update_job(job_id: str, status: str, exit_code: int = 0, stdout: str = "", stderr: str = "", evicted: bool = False, checkpoint_saved: bool = False):
     payload = {
-        #job_id is already in the URL, and the master reads it from there
         "status": status,
+        "worker_id": WORKER_ID,
         "exit_code": exit_code,
         "stdout": stdout,
         "stderr": stderr,
         "evicted": evicted,
-        "checkpoint_saved": checkpoint_saved
+        "checkpoint_saved": checkpoint_saved,
     }
     try:
         requests.put(f"{MASTER_URL}/jobs/{job_id}", json=payload)
@@ -222,7 +225,7 @@ def execute_job_thread(job: Dict[str, Any]):
                             buffer.write(chunk)
                         
                     with tarfile.open(tar_path, "r:gz") as tar:
-                        tar.extractall(path=workspace_dir)
+                        tar.extractall(path=workspace_dir, filter ="data")
                     os.remove(tar_path)
             
             
@@ -236,7 +239,7 @@ def execute_job_thread(job: Dict[str, Any]):
                         for chunk in resp.iter_content(chunk_size = 8192):
                             buffer.write(chunk)
                     with tarfile.open(checkpoint_tar_path, "r:gz") as tar:
-                        tar.extractall(path=workspace_dir)
+                        tar.extractall(path=workspace_dir, filter ="data")
                     os.remove(checkpoint_tar_path)
                 
             # dynamically build the volume mount dictionary
@@ -289,8 +292,8 @@ def execute_job_thread(job: Dict[str, Any]):
                 time.sleep(2)
 
             vacated_by_master.discard(job_id)
-            stdout = container.logs(stdout=True, stderr=False).decode("utf-8")
-            stderr = container.logs(stdout=False, stderr=True).decode("utf-8")
+            stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+            stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
 
             if evicted:
                 stderr += f"\n[SYSTEM] Job gracefully vacated after exceeding {runtime_limit}s slice."

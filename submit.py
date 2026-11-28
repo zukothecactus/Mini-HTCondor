@@ -4,7 +4,6 @@ import os
 import tarfile
 import tempfile
 import sys
-from websockets import ConnectionClosedOK
 from websockets.sync.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from typing import Optional
@@ -53,17 +52,22 @@ def parse_sub_file(filepath):
 def submit_jobs(submit_filepath):
     '''translate the parsed dictionary into a REST payload (for the master) and handle sandboxing (input/output files)'''
     default_job_def, queue_count = parse_sub_file(submit_filepath)
-    
+
+    input_files_str = default_job_def.get("transfer_input_files", "")
+    input_files = [f.strip() for f in input_files_str.split(',') if f.strip()]
+    missing_files = [f for f in input_files if not os.path.exists(f)]
+    if missing_files:
+        print(f"Error: Missing local input file(s) {missing_files}. Aborting submission.")
+        return
+
     for i in range(queue_count):
-        #mapping the dict to the pydatic models
         executable = default_job_def.get("executable", "echo 'No executable specified'")
         arguments = default_job_def.get("arguments", "")
-        input_files_str = default_job_def.get("transfer_input_files", "")
 
         payload = {
             "docker_image": default_job_def.get("docker_image"),
             "command": f"{executable} {arguments}".strip(),
-            "status": "SPOOLING" if input_files_str else "QUEUED",
+            "status": "SPOOLING" if input_files else "QUEUED",
             "required_cpus": float(default_job_def.get("request_cpus")),
             "required_ram": float(default_job_def.get("request_memory")),
             "requirements": default_job_def.get("requirements"),
@@ -81,31 +85,23 @@ def submit_jobs(submit_filepath):
         job_id = job.get("job_id")
         print(f"[{i+1}/{queue_count}] Job {job_id} submitted successfully.")
         
-        #handling file sandboxing (input files)
-        input_files_str = default_job_def.get("transfer_input_files", "")
-        if input_files_str:
-            input_files = [f.strip() for f in input_files_str.split(',') if f.strip()]
-            
-            #temporary compressed tarball for the input files
+        if input_files:
             with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp_tar:
                 tar_path = tmp_tar.name
                 
-            with tarfile.open(tar_path, "w:gz") as tar:
-                for file_path in input_files:
-                    if os.path.exists(file_path):
-                        # arcname ensures we don't preserve the local absolute path structure
+            try:
+                with tarfile.open(tar_path, "w:gz") as tar:
+                    for file_path in input_files:
                         tar.add(file_path, arcname=os.path.basename(file_path))
-                    else:
-                        print(f"      -> Warning: Input file '{file_path}' not found locally!")
-                        
-            #upload the tarball to the master
-            with open(tar_path, 'rb') as f_data:
-                upload_resp = requests.post(
-                    f"{MASTER_URL}/jobs/{job_id}/input",
-                    files={"file": ("input.tar.gz", f_data, "application/gzip")}
-                )
-            
-            os.remove(tar_path) # Clean up the local temp file
+                            
+                with open(tar_path, 'rb') as f_data:
+                    upload_resp = requests.post(
+                        f"{MASTER_URL}/jobs/{job_id}/input",
+                        files={"file": ("input.tar.gz", f_data, "application/gzip")}
+                    )
+            finally:
+                if os.path.exists(tar_path):
+                    os.remove(tar_path)
             
             if upload_resp.status_code == 200:
                 print(f"      -> Input sandbox packaged and uploaded.")

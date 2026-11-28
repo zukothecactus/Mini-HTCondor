@@ -30,12 +30,12 @@ class Job(BaseModel):
     assigned_worker_id: Optional[str] = None #if a worker dies, all his jobs will be queued again
     
     #requiremens for the job
-    required_cpus: float = 1.0
-    required_ram: float = 512.0 #in MB
+    required_cpus: float = Field(default=1.0, gt=0)
+    required_ram: float = Field(default=512.0, gt=0) #in MB
     
     #for the lease
-    retry_count: int = 0
-    max_retries: int = 3    
+    retry_count: int = Field(default=0, ge=0)
+    max_retries: int = Field(default=3, ge=0)    
     
     #for ClassAd matching
     #an expression instead of our hardcoded logic
@@ -63,7 +63,7 @@ class Job(BaseModel):
     #for job scheduling
     submitter_id: str = "default_user"
     user_priority: int = 0 #lower number means higher priority
-    estimated_runtime: int = 3600 #in seconds, for backfilling
+    estimated_runtime: int = Field(default=3600, ge=0) #in seconds, for backfilling
     
     started_at: Optional[datetime] = None
     hold_reason: Optional[str] = None
@@ -100,6 +100,7 @@ class Worker(BaseModel):
 #request models
 class JobUpdateRequest(BaseModel):
     status: JobStatus
+    worker_id: Optional[str] = None
     exit_code: Optional[int] = None
     stdout: Optional[str] = None
     stderr: Optional[str] = None

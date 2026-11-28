@@ -83,10 +83,13 @@ class ClassAdASTEvaluator(ast.NodeVisitor):
             return UNDEFINED
         if isinstance(node.op, ast.Not):
             return not bool(operand)
-        if isinstance(node.op, ast.USub):
-            return -operand
-        if isinstance(node.op, ast.UAdd):
-            return +operand
+        try:
+            if isinstance(node.op, ast.USub):
+                return -operand
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+        except TypeError:
+            return UNDEFINED
         raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
 
     def visit_BinOp(self, node: ast.BinOp) -> Any:
@@ -131,14 +134,15 @@ class ClassAdASTEvaluator(ast.NodeVisitor):
         for op, comparator in zip(node.ops, node.comparators):
             right = self.visit(comparator)
 
-            # Meta-operators (`is UNDEFINED` / `is not UNDEFINED`) like HTCondor =?= and =!=
-            if isinstance(op, ast.Is):
-                if left is not right:
-                    return False
-                left = right
-                continue
-            if isinstance(op, ast.IsNot):
-                if left is right:
+            # Meta-operators (`is` / `is not`) like HTCondor =?= and =!=:
+            # UNDEFINED only equals UNDEFINED; defined values match by strict type and value.
+            if isinstance(op, (ast.Is, ast.IsNot)):
+                if left is UNDEFINED or right is UNDEFINED:
+                    meta_equal = (left is right)
+                else:
+                    meta_equal = (type(left) is type(right) and left == right)
+                matched = meta_equal if isinstance(op, ast.Is) else (not meta_equal)
+                if not matched:
                     return False
                 left = right
                 continue
@@ -181,7 +185,12 @@ class ClassAdASTEvaluator(ast.NodeVisitor):
             if isinstance(target, dict):
                 key = self.visit(node.args[0])
                 default = self.visit(node.args[1]) if len(node.args) == 2 else UNDEFINED
-                return target.get(key, default)
+                if key is UNDEFINED:
+                    return default
+                try:
+                    return target.get(key, default)
+                except TypeError:
+                    return UNDEFINED
         raise ValueError("Function/method calls are disallowed in ClassAd expressions")
 
 def build_classad_context(job: Any, worker: Any) -> Dict[str, Any]:
@@ -189,8 +198,8 @@ def build_classad_context(job: Any, worker: Any) -> Dict[str, Any]:
     w_dump = worker.model_dump()
     j_dump = job.model_dump()
     return {
-        "worker": {**w_dump.get("custom_attributes", {}), **w_dump},
-        "job": {**j_dump.get("custom_attributes", {}), **j_dump},
+        "worker": {**(w_dump.get("custom_attributes") or {}), **w_dump},
+        "job": {**(j_dump.get("custom_attributes") or {}), **j_dump},
     }
 
 
