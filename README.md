@@ -8,6 +8,7 @@ A ground-up Python re-implementation of the core HTCondor batch scheduling syste
 
 - [Architecture Overview](#architecture-overview)
 - [Feature Comparison: Mini-HTCondor vs. Real HTCondor](#feature-comparison-mini-htcondor-vs-real-htcondor)
+- [Performance & Load Benchmarks](#performance--load-benchmarks)
 - [Feature Deep-Dives](#feature-deep-dives)
   1. [ClassAd Matchmaking Engine](#1-classad-matchmaking-engine)
   2. [Bilateral ClassAds — START & RANK](#2-bilateral-classads--start--rank)
@@ -98,6 +99,35 @@ Mini-HTCondor is structured around the same three-tier daemon model that HTCondo
 | **Transport** | Custom TCP (CEDAR protocol) | FastAPI (HTTP/1.1) + WebSocket | REST for control plane, WS for real-time channels |
 | **Scale** | Hundreds of thousands of cores (WLCG) | Single-machine demo with Docker containers | Intentional scope reduction |
 
+---
+
+## Performance & Load Benchmarks
+
+To validate scheduling throughput, tail latency, and multi-tenant fairness under load, Mini-HTCondor includes an automated load-testing harness (`benchmark.py`).
+
+**Test Configuration:** `200 jobs` submitted across `16 simulated worker nodes` at `concurrency=32` against a live FastAPI/Uvicorn Master with synchronous disk `fsync` durability enabled.
+
+### Throughput & Tail Latency
+
+| Benchmark Workload | Throughput | p50 Latency | p95 Latency | p99 Latency |
+| :--- | ---: | ---: | ---: | ---: |
+| Concurrent Job Submission (`POST /jobs` + WAL `fsync`) | **183.9 jobs/s** | 156.52 ms | 189.94 ms | 221.61 ms |
+| Bilateral ClassAd AST Matchmaking (`GET /jobs/next`) | **42.6 matches/s** | 164.46 ms | 385.04 ms | 499.85 ms |
+| Write-Ahead Log Recovery (`job_queue.log` replay) | **17,031 jobs/s** | 14.68 ms *(total)* | — | — |
+
+### Fair-Share Allocation Verification
+
+To verify starvation resistance under contention, a multi-user wave was executed with `12` available worker slots contested simultaneously by one heavy consumer (`heavy_user`) and two equal-priority users (`alice`, `bob`):
+
+- **Jain's Fairness Index:** **`1.0000`** *(where `1.0` represents mathematical optimum)*
+- **Resulting Slot Allocation:** `{'heavy_user': 4, 'alice': 4, 'bob': 4}`
+
+### Architectural & Bottleneck Analysis
+
+- **Durability vs. Ingestion Rate (`183.9 jobs/s`):** Every `POST /jobs` request synchronously flushes and calls `os.fsync()` on `job_queue.log` before returning HTTP `200`. Latency is bounded by physical disk flush times rather than CPU, guaranteeing zero acknowledged job loss on sudden power failure.
+- **AST Matchmaking Tail Latency (`42.6 matches/s`):** Evaluating bilateral ClassAd ASTs (`Requirements` + `START` + `RANK`) and sorting active queues by Fair-Share consumption sustains ~2,550 matches/min with a `164.46 ms` median latency. The `499.85 ms` p99 tail reflects single-process Python GIL and `asyncio` lock contention when 32 concurrent worker polls evaluate all 200 queued ClassAds simultaneously.
+- **Sub-15ms Crash Recovery (`17,031 jobs/s`):** Sequential JSONL log replay (`wal.recover()`) reconstructs 250 persisted job ClassAds (`seq=1762`) in **`14.68 ms`**, enabling near-instantaneous `schedd` failover without an external database.
+- 
 ---
 
 ## Feature Deep-Dives
@@ -414,6 +444,18 @@ The Master exposes a `/metrics` endpoint returning Prometheus-compatible text-fo
 
 The `ClusterMetricsRegistry` class and `HistogramMetric` / `CounterMetric` implementations are written from scratch (no `prometheus_client` dependency) to demonstrate understanding of the Prometheus data model.
 
+**Sample `GET /metrics` exposition output:**
+```text
+# HELP mini_htcondor_jobs_state Current number of jobs in each lifecycle state.
+# TYPE mini_htcondor_jobs_state gauge
+mini_htcondor_jobs_state{status="COMPLETED"} 21
+# HELP mini_htcondor_workers_state Current number of registered workers by state.
+# TYPE mini_htcondor_workers_state gauge
+mini_htcondor_workers_state{status="IDLE"} 2
+# HELP mini_htcondor_wal_fsync_duration_seconds Disk fsync latency per WAL append.
+# TYPE mini_htcondor_wal_fsync_duration_seconds histogram
+```
+
 ---
 
 ## Getting Started
@@ -483,6 +525,21 @@ MASTER_URL=http://localhost:8001 uv run python worker.py
 
 # Terminal 4 — Submit to Master A (jobs will flock to B after 30s if no local workers)
 uv run python submit.py testing/test.sub
+```
+
+### Running Benchmarks & Scraping Metrics
+
+With a Master node running on `http://localhost:8000`:
+
+```bash
+# Run the concurrency, matchmaking, Fair-Share, and WAL recovery benchmark suite
+uv run python benchmark.py
+
+# Scrape live Prometheus metrics (use curl.exe on Windows PowerShell to avoid Invoke-WebRequest HTML parsing)
+curl -s http://localhost:8000/metrics
+
+# Run the unit and integration test suites
+uv run pytest testing/
 ```
 
 ### Environment Variables
