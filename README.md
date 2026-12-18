@@ -196,7 +196,9 @@ Mini-HTCondor implements the equivalent **three-sandbox model**:
 | **Output** | `transfer_output_files = true` | Worker → Master → Client | `POST /jobs/{id}/output` |
 | **Checkpoint** | On graceful eviction | Worker → Master | `POST /jobs/{id}/checkpoint` |
 
-`submit.py` packages all listed `transfer_input_files` into a single `.tar.gz` using Python's `tarfile` module, uploads it as a multipart form-data payload, and the Worker extracts it into an isolated `worker_workspaces/{job_id}/` directory that is bind-mounted into the Docker container at `/workspace`. On completion, the entire workspace is re-archived and uploaded as the output sandbox.
+`submit.py` packages all listed `transfer_input_files` into a single `.tar.gz` using Python's `tarfile` module, uploads it as a multipart form-data payload, and the Worker extracts it into an isolated `worker_workspaces/{job_id}/` directory that is bind-mounted into the Docker container at `/workspace`. On normal completion (`exit_code == 0` and not terminated/evicted), the Worker re-archives `/workspace` and uploads it via `POST /jobs/{id}/output?worker_id=<worker_id>`. If the upload fails (non-200), the Worker reports the job `FAILED` rather than silently marking it `COMPLETED`.
+
+To prevent lease-expired zombie workers from overwriting a newer attempt's artifacts, `POST /jobs/{id}/output` verifies that the job is in `ASSIGNED` or `RUNNING` state (and matches `worker_id` when supplied), streams the payload to a per-request `.tmp` file, and re-verifies state and ownership under `state_lock` right before atomically committing via `os.replace()` (returning HTTP 409 on conflict).
 
 ---
 
@@ -266,7 +268,7 @@ Two eviction triggers exist:
 1. **Autonomous preemption:** `elapsed_time > estimated_runtime` — the job exceeded its declared time slice.
 2. **Master-initiated vacate:** The Master sends a `vacate_job` message over the control WebSocket (triggered by `condor_hold` or resource reclamation), which the Worker handles by calling `container.stop(timeout=10)`.
 
-The Worker passes `exec {command}` to the shell so the Python process (not the shell) becomes PID 1 inside the container and receives SIGTERM directly — avoiding the common Docker signal-swallowing problem with `sh -c`.
+The Worker sets `entrypoint=["/bin/sh", "-c"]` and `command=[f"exec {command}"]` when launching containers — deterministically overriding any custom image `ENTRYPOINT` while making the target process PID 1 inside the container so it receives `SIGTERM` directly (avoiding `/bin/sh` signal swallowing). Before starting a container, `worker.py` checks `docker_client.images.get(image)` locally before falling back to `images.pull(image)` so locally built images work without a remote registry, and initializes the Docker client lazily (`get_docker_client()`) so importing `worker.py` in tests does not require a running Docker daemon.
 
 ---
 
@@ -314,9 +316,9 @@ CERN's Virtual Machine File System (CVMFS) distributes multi-terabyte software a
 
 Mini-HTCondor emulates this by:
 
-1. **Worker advertisement:** The Worker's heartbeat ClassAd includes `"cached_datasets": ["Run2012BC_DoubleMuParked_Muons"]` as a custom attribute.
-2. **Job matching:** A `.sub` file can require `'Run2012BC_DoubleMuParked_Muons' in worker.cached_datasets` in its `requirements` expression, so the job only lands on a worker with the data.
-3. **Bind mount injection:** The Worker dynamically adds the host dataset path to the Docker volume dictionary as a read-only mount (`mode: 'ro'`), exposing it at `/mnt/cvmfs/cms_open_data` inside the container — bypassing any network transfer.
+1. **Dynamic worker advertisement:** `worker.py` inspects `SHARED_DATA_DIR` (defaults to `./shared_cvmfs_data`) and advertises `has_cvmfs` and `cached_datasets` (the `.root` file stems actually present on disk) in its heartbeat ClassAd, preventing false matches onto workers without the dataset.
+2. **Job matching:** A `.sub` file or REST job payload can require `'Run2012BC_DoubleMuParked_Muons' in worker.cached_datasets` in its `requirements` expression, so the job only lands on a worker with the data.
+3. **Bind mount injection:** When `SHARED_DATA_DIR` exists, the Worker dynamically bind-mounts it read-only (`mode: 'ro'`) at `/mnt/cvmfs/cms_open_data` inside the container — bypassing per-job network transfers.
 4. **RANK affinity:** The Worker's default rank expression assigns a score of `10.0` to jobs that reference the CMS dataset, making data-local scheduling strongly preferred over network-based alternatives.
 
 ---
@@ -497,6 +499,13 @@ uv run python submit.py testing/test.sub
 | `SELF_MASTER_URL` | `http://localhost:8000` | This Master's public URL (for flock callbacks) |
 | `WORKER_START_EXPR` | `True` | Worker policy expression |
 | `WORKER_RANK_EXPR` | *(CVMFS-preferring expression)* | Worker RANK expression |
+| `SHARED_DATA_DIR` | `./shared_cvmfs_data` | Host directory bind-mounted read-only at `/mnt/cvmfs/cms_open_data` |
+
+### Running Tests
+
+```bash
+uv run python -m pytest -q
+```
 
 ---
 
@@ -520,7 +529,8 @@ Mini-HTCondor/
 │   ├── script_checkpoint.py   # Stateful script for checkpoint demo
 │   ├── script_cvmfs.py        # CVMFS dataset access demo
 │   ├── classad_test.py        # Pytest suite for ClassAd evaluator
-│   └── flock_test.py          # Pytest suite for flocking logic
+│   ├── flock_test.py          # Pytest suite for flocking logic
+│   └── worker_output_test.py  # Pytest suite for worker Docker/CVMFS & 409 output ownership checks
 ├── spool_files/        # Runtime: input/output/checkpoint sandboxes + WAL
 ├── shared_cvmfs_data/  # Emulated CVMFS dataset mount point
 ├── worker_workspaces/  # Per-job isolated execution directories (auto-cleaned)

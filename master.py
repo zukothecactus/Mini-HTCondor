@@ -908,19 +908,53 @@ def download_job_input(job_id: str):
     return FileResponse(file_path, media_type='application/gzip', filename=f"{job_id}_in.tar.gz")
      
 @app.post("/jobs/{job_id}/output")
-async def upload_job_output(job_id: str, file: UploadFile = File(...)):
+async def upload_job_output(
+    job_id: str,
+    file: UploadFile = File(...),
+    worker_id: Optional[str] = None,
+):
     with state_lock:
         if job_id not in jobs:
             raise HTTPException(status_code=404, detail="Job not found")
-    file_path = SPOOL_DIR / f"{job_id}_out.tar.gz"
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        job = jobs[job_id]
+        if job.status not in (JobStatus.ASSIGNED, JobStatus.RUNNING):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot upload output for job in state {job.status.value}",
+            )
+        if worker_id is not None and job.assigned_worker_id != worker_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Worker {worker_id} does not own job {job_id}",
+            )
 
-    with state_lock:
-        if job_id not in jobs:
-            raise HTTPException(status_code=404, detail="Job not found")
-        jobs[job_id].has_output_sandbox = True
-        wal.log_set_attr(job_id, {"has_output_sandbox": True}, jobs)
+    file_path = SPOOL_DIR / f"{job_id}_out.tar.gz"
+    tmp_path = SPOOL_DIR / f"{job_id}_out.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        with state_lock:
+            if job_id not in jobs:
+                raise HTTPException(status_code=404, detail="Job not found")
+            job = jobs[job_id]
+            if job.status not in (JobStatus.ASSIGNED, JobStatus.RUNNING):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot commit output for job in state {job.status.value}",
+                )
+            if worker_id is not None and job.assigned_worker_id != worker_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Worker {worker_id} no longer owns job {job_id}",
+                )
+            os.replace(tmp_path, file_path)
+            job.has_output_sandbox = True
+            wal.log_set_attr(job_id, {"has_output_sandbox": True}, jobs)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return {"message": "Output files uploaded successfully."}
 
 #job checkpointing endpoints

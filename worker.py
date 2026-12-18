@@ -6,10 +6,11 @@ import docker
 import tempfile
 import tarfile
 import os
+from pathlib import Path
 import shutil
 import json
 from websockets.sync.client import connect as ws_connect
-from typing import Dict, Any
+from typing import Dict, Any, Tuple, List
 
 MASTER_URL = os.getenv("MASTER_URL", "http://localhost:8000").rstrip("/")
 WS_MASTER_URL = MASTER_URL.replace("http://", "ws://").replace("https://", "wss://")
@@ -17,10 +18,13 @@ WS_MASTER_URL = MASTER_URL.replace("http://", "ws://").replace("https://", "wss:
 WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"  # Unique identifier for this worker
 HEARTBEAT_INTERVAL = 5  # seconds
 
-#key = host path (windows), value = container path (linux)
-LOCAL_DATASET = {
-    os.path.abspath("./shared_cvmfs_data"): "/mnt/cvmfs/cms_open_data"
-}
+# Host shared data directory -> read-only container CVMFS mount
+_DEFAULT_SHARED_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "shared_cvmfs_data"
+)
+SHARED_DATA_DIR = os.path.abspath(os.getenv("SHARED_DATA_DIR", _DEFAULT_SHARED_DATA_DIR))
+SHARED_DATA_MOUNT = "/mnt/cvmfs/cms_open_data"
+LOCAL_DATASET = {SHARED_DATA_DIR: SHARED_DATA_MOUNT}
 
 WORKER_START_EXPR = os.getenv("WORKER_START_EXPR", "True")
 WORKER_RANK_EXPR = os.getenv(
@@ -28,12 +32,34 @@ WORKER_RANK_EXPR = os.getenv(
     "10.0 if 'Run2012BC_DoubleMuParked_Muons' in job.requirements else (5.0 / (job.estimated_runtime + 1))"
 )
 
-#initializing a docker client
-try:
-    docker_client = docker.from_env()
-except docker.errors.DockerException:
-    print("Error: Docker is not running. Please start Docker Engine.")
-    exit(1)
+# Lazily initialized Docker client so importing worker.py does not require a running daemon
+docker_client = None
+_docker_client_lock = threading.Lock()
+
+
+def get_docker_client():
+    global docker_client
+    with _docker_client_lock:
+        if docker_client is None:
+            docker_client = docker.from_env()
+        return docker_client
+
+
+def get_cvmfs_advertisement() -> Tuple[bool, List[str]]:
+    """Advertise CVMFS availability and cached .root datasets based on actual disk presence."""
+    shared_path = Path(SHARED_DATA_DIR)
+    if not shared_path.is_dir():
+        return False, []
+    cached = sorted(p.stem for p in shared_path.glob("*.root") if p.is_file())
+    return True, cached
+
+
+def ensure_image(client, image: str) -> None:
+    """Use a locally available image if present; otherwise pull from registry."""
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        client.images.pull(image)
     
 active_jobs_lock = threading.Lock()
 active_jobs_count = 0
@@ -136,6 +162,7 @@ def get_worker_status() -> str:
 def heartbeat_daemon():
     while True:
         status = get_worker_status()
+        has_cvmfs, cached_datasets = get_cvmfs_advertisement()
         try:
             resp = requests.post(
                 f"{MASTER_URL}/workers/{WORKER_ID}/heartbeat",
@@ -147,8 +174,8 @@ def heartbeat_daemon():
                     "rank_expression": WORKER_RANK_EXPR,
                     "custom_attributes": {
                         "os_family": "el9",
-                        "has_cvmfs": True,
-                        "cached_datasets": ["Run2012BC_DoubleMuParked_Muons"],
+                        "has_cvmfs": has_cvmfs,
+                        "cached_datasets": cached_datasets,
                         "gpu_available": False,
                     },
                 },
@@ -203,10 +230,10 @@ def execute_job_thread(job: Dict[str, Any]):
     
     print(f"[{WORKER_ID}] Picked up job {job_id}. Pulling {image}...")
     
-    #2. Job processing: pull the docker image and run the command
+    #2. Job processing: ensure the docker image is available and run the command
     try:
-        #so that the image exists locally
-        docker_client.images.pull(image)
+        client = get_docker_client()
+        ensure_image(client, image)
         
         #local directory within the project folder that Docker can easily mount
         workspace_dir = os.path.abspath(f"./worker_workspaces/{job_id}")
@@ -244,18 +271,18 @@ def execute_job_thread(job: Dict[str, Any]):
                 
             # dynamically build the volume mount dictionary
             volumes_dict = {workspace_dir: {'bind': '/workspace', 'mode': 'rw'}}
-            for host_path, guest_path in LOCAL_DATASET.items():
-                if os.path.exists(host_path):
-                    volumes_dict[host_path] = {'bind': guest_path, 'mode': 'ro'}
-                else:
-                    print(f"[{WORKER_ID}] Warning: Local dataset path '{host_path}' does not exist. Skipping mount.")
+            if os.path.isdir(SHARED_DATA_DIR):
+                volumes_dict[SHARED_DATA_DIR] = {'bind': SHARED_DATA_MOUNT, 'mode': 'ro'}
+            else:
+                print(f"[{WORKER_ID}] Warning: Local dataset path '{SHARED_DATA_DIR}' does not exist. Skipping mount.")
         
-            '''passing a raw string command to Docker runs it inside shell invocation mode (/bin/sh -c). The shell process becomes PID 1 inside the container. When Docker issues a SIGTERM, POSIX shells ignore signals for child processes by default, causing SIGTERM to be swallowed and resulting in hard SIGKILL eviction without checkpointing. Passing "exec python script.py" directly fails because exec is a shell builtin, not a binary in $PATH.'''
+            '''Override any image ENTRYPOINT with ["/bin/sh", "-c"] and pass ["exec <command>"] so the target process becomes PID 1 inside the container and receives SIGTERM directly.'''
             # run the container detached
             print(f"[{WORKER_ID}] Executing: {command} in sandboxed environment.")
-            container = docker_client.containers.run(
+            container = client.containers.run(
                 image = image,
-                command = ["/bin/sh", "-c", f"exec {command}"],
+                entrypoint = ["/bin/sh", "-c"],
+                command = [f"exec {command}"],
                 nano_cpus = nano_cpus,
                 mem_limit = mem_limit, 
                 volumes = volumes_dict,
@@ -318,23 +345,9 @@ def execute_job_thread(job: Dict[str, Any]):
                         )
                         checkpoint_uploaded = (ckpt_resp.status_code == 200)
 
-            if job.get("has_output_sandbox") and not evicted:
-                # Only upload final output sandbox when job finishes (not on intermediate vacate)
-                out_tar_path = os.path.join(workspace_dir, "output.tar.gz")
-                with tarfile.open(out_tar_path, "w:gz") as tar:
-                    for item in os.listdir(workspace_dir):
-                        if item != "output.tar.gz":
-                            tar.add(os.path.join(workspace_dir, item), arcname=item)
-
-                with open(out_tar_path, "rb") as f:
-                    requests.post(
-                        f"{MASTER_URL}/jobs/{job_id}/output",
-                        files={"file": ("output.tar.gz", f, "application/gzip")}
-                    )
-
             if job_id in terminated_by_master:
                 terminated_by_master.discard(job_id)
-                print(f"[{WORKER_ID}] Skipping outcome report for {job_id} (terminated by Master).")
+                print(f"[{WORKER_ID}] Skipping output upload and outcome report for {job_id} (terminated by Master).")
             elif evicted:
                 update_job(
                     job_id,
@@ -346,8 +359,43 @@ def execute_job_thread(job: Dict[str, Any]):
                     checkpoint_saved=checkpoint_uploaded,
                 )
             else:
-                final_status = "COMPLETED" if raw_exit_code == 0 else "FAILED"
-                update_job(job_id, status=final_status, exit_code=raw_exit_code, stdout=stdout, stderr=stderr)
+                upload_failed_detail = None
+                if job.get("has_output_sandbox") and raw_exit_code == 0:
+                    out_tar_path = os.path.join(workspace_dir, "output.tar.gz")
+                    with tarfile.open(out_tar_path, "w:gz") as tar:
+                        for item in os.listdir(workspace_dir):
+                            if item != "output.tar.gz":
+                                tar.add(os.path.join(workspace_dir, item), arcname=item)
+
+                    with open(out_tar_path, "rb") as f:
+                        out_resp = requests.post(
+                            f"{MASTER_URL}/jobs/{job_id}/output",
+                            params={"worker_id": WORKER_ID},
+                            files={"file": ("output.tar.gz", f, "application/gzip")},
+                        )
+                    if out_resp.status_code != 200:
+                        upload_failed_detail = (
+                            f"\n[SYSTEM] Output sandbox upload failed "
+                            f"({out_resp.status_code}): {out_resp.text}"
+                        )
+
+                if upload_failed_detail is not None:
+                    update_job(
+                        job_id,
+                        status="FAILED",
+                        exit_code=raw_exit_code if raw_exit_code != 0 else -1,
+                        stdout=stdout,
+                        stderr=stderr + upload_failed_detail,
+                    )
+                else:
+                    final_status = "COMPLETED" if raw_exit_code == 0 else "FAILED"
+                    update_job(
+                        job_id,
+                        status=final_status,
+                        exit_code=raw_exit_code,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
             
         finally:
             with active_containers_lock:
@@ -369,6 +417,12 @@ def execute_job_thread(job: Dict[str, Any]):
     
 def run_worker():
     """main loop for the worker to send heartbeats and process jobs"""
+    try:
+        get_docker_client()
+    except docker.errors.DockerException:
+        print("Error: Docker is not running. Please start Docker Engine.")
+        raise SystemExit(1)
+
     print(f"[{WORKER_ID}] starting up...")
     
     hb_thread = threading.Thread(target=heartbeat_daemon, daemon=True)
